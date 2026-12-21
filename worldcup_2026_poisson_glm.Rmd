@@ -1,0 +1,1324 @@
+---
+title: "Progetto PEC di Statistica - Mondiali di calcio 2026"
+subtitle: "GLM di Poisson (ML), penalità L2 (Ridge) e L1 (Lasso), con confronto finale"
+author: "Costa Leonardo - Martinelli Massimo - Sepirsi Consalvi Matteo"
+date: "13/07/2026"
+output:
+  html_document:
+    df_print: default
+    self_contained: true
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    number_sections: false
+---
+
+*Sapienza Università di Roma - Percorso d'Eccellenza - Docente Prof. Andrea Tancredi - A.A. 2025/26*
+
+La risposta `y_gol` sono i gol segnati nei 90 minuti. L'unità è la diade (squadra, partita), due righe per partita. Stima su 100 partite fino ai quarti (200 righe); 20 covariate offerte alla penalizzazione. Le due semifinali sono previste in forma analitica (griglia di Poisson, nessuna simulazione). Il confronto usa due metriche, la verosimiglianza cross-validata (Sez. 9) e l'RPS fuori campione (Sez. 10).
+
+```{r setup, include=FALSE}
+library(penalized)
+options(width = 110)
+knitr::opts_chunk$set(echo = TRUE, fig.width = 8, fig.height = 5)
+```
+
+## Sezione 0 - Configurazione
+
+I parametri globali comprendono percorso del dato, seme, numero di fold, tetto sui gol per la griglia di Poisson, soglie over.
+
+```{r}
+CFG <- list(
+  csv         = "data/dati_mondiali_2026.csv",
+  seed        = 20260713,
+  n_fold      = 10,
+  max_gol     = 12,
+  soglie_over = c(1.5, 2.5, 3.5)
+)
+
+set.seed(CFG$seed)
+```
+
+## Sezione 1 - Lettura e controlli d'integrità
+
+Lettura del CSV e controllo delle dimensioni.
+
+```{r}
+D <- read.csv(CFG$csv, stringsAsFactors = FALSE)
+dim(D)
+```
+
+Divisione stima / previsione, con guardia sui conteggi.
+
+```{r}
+tr <- which(D$fase != "Semifinali")
+sf <- which(D$fase == "Semifinali")
+y  <- D$y_gol
+stopifnot(length(tr) == 200, length(sf) == 4)
+```
+
+Distribuzione dei gol in stima e dispersione marginale. Il rapporto varianza/media > 1 è dispersione *marginale*, racchiude l'eterogeneità fra squadre forti e deboli, cioè ciò che le covariate devono spiegare; il test sulla dispersione *residua* è a fine Sez. 8.
+
+```{r}
+m <- mean(y[tr]); v <- var(y[tr])
+RAPP_VAR_MEDIA <- v / m                              # riusato in Sez 8
+
+table(y[tr])
+data.frame(media = round(m, 4), varianza = round(v, 4), var_media = round(RAPP_VAR_MEDIA, 4))
+```
+
+## Sezione 2 - Disegno delle 20 covariate candidate
+
+Le covariate di *forza* entrano come differenza squadra - avversario, imponendo β(mia) = -β(sua) (restrizione dichiarata nella Metodologia). Nessuna covariata è esclusa a priori, sono candidate tutte quelle osservabili *prima* della partita e verificabili su fonte pubblica; quali contino davvero lo stabilisce la penalizzazione (Sez. 8). In totale 20 covariate, 9 di forza, 3 di pedigree ai Mondiali, 3 di contesto, 5 dummy di confederazione (tutte tranne UEFA, riferimento).
+
+Il data frame `X` (una colonna per covariata) si costruisce per blocchi.
+
+```{r}
+X <- data.frame(row.names = seq_len(nrow(D)))
+```
+
+#### A - Forza (differenze squadra - avversario)
+
+```{r}
+X$d_elo         <- D$sq_elo            - D$av_elo
+X$d_punti_fifa  <- D$sq_punti_fifa     - D$av_punti_fifa
+X$d_log_valore  <- log(D$sq_valore_tot) - log(D$av_valore_tot)
+X$d_top5        <- D$sq_n_top5         - D$av_n_top5
+X$d_CL          <- D$sq_n_cl           - D$av_n_cl
+X$d_EL          <- D$sq_n_el           - D$av_n_el
+X$d_eta         <- D$sq_eta_media      - D$av_eta_media
+X$d_presenze    <- D$sq_presenze_medie - D$av_presenze_medie
+X$d_ospitante   <- D$sq_ospitante      - D$av_ospitante
+```
+
+#### B - Pedigree ai Mondiali (albo d'oro FIFA)
+
+```{r}
+X$d_titoli      <- D$sq_titoli_wc      - D$av_titoli_wc
+X$d_partec      <- D$sq_partec_wc      - D$av_partec_wc
+X$d_miglior     <- D$sq_miglior_wc     - D$av_miglior_wc
+```
+
+#### C - Contesto della partita
+
+```{r}
+##  Queste non sono differenze fra le due squadre, ma variano entro la stessa
+##  squadra da una partita all'altra.
+X$knockout       <- as.numeric(D$fase != "Gironi")
+X$terza_giornata <- D$terza_giornata            # 3a giornata di girone
+X$altitudine     <- D$altitudine_m / 100        # in ettometri
+```
+
+#### D - Confederazione (differenza di appartenenza; UEFA = riferimento)
+
+```{r}
+for (cf in setdiff(sort(unique(na.omit(D$sq_conf))), "UEFA"))
+  X[[paste0("conf_", cf)]] <- as.numeric(D$sq_conf == cf) - as.numeric(D$av_conf == cf)
+```
+
+Le 20 covariate candidate.
+
+```{r}
+NOMI_CAND <- names(X)
+data.frame(covariata = NOMI_CAND)
+```
+
+## Sezione 3 - Filtro
+
+Il filtro esclude **colonne**, non righe. Una covariata entra solo se è completa nelle 200 righe di stima *e* nelle 4 da prevedere, e se non è costante nelle righe di stima.
+
+```{r}
+completa <- colSums(is.na(X[c(tr, sf), , drop = FALSE])) == 0
+costante <- apply(X[tr, , drop = FALSE], 2, sd) < 1e-9
+usabili  <- completa & !costante
+X    <- X[, usabili, drop = FALSE]
+CAND <- names(X)
+
+print(data.frame(candidate = length(usabili), entrano = length(CAND), scartate = sum(!usabili)),
+      row.names = FALSE)
+
+## ifelse mette "ha NA" prima di "costante", così una colonna con NA è scartata per quello.
+if (any(!usabili))
+  print(data.frame(covariata = names(usabili)[!usabili],
+                   motivo    = ifelse(!completa[!usabili], "ha NA", "costante nelle righe di stima")),
+        row.names = FALSE)
+```
+
+## Sezione 4 - Descrittive e collinearità
+
+Descrittive delle covariate sulle 200 righe di stima, con media, sd e range.
+
+```{r}
+des <- data.frame(
+  covariata = CAND,
+  media     = round(sapply(X[tr, ], mean), 3),
+  sd        = round(sapply(X[tr, ], sd),   3),
+  min       = round(sapply(X[tr, ], min),  3),
+  max       = round(sapply(X[tr, ], max),  3)
+)
+print(des, row.names = FALSE)
+```
+
+La collinearità, misurata dal numero di condizione della matrice di correlazione e dal VIF.
+
+```{r}
+R   <- cor(X[tr, ])
+ev  <- eigen(R, symmetric = TRUE, only.values = TRUE)$values
+ci  <- sqrt(max(ev) / min(ev))
+vif <- diag(solve(R))                # VIF_j = 1/(1 - R^2_j)
+
+## soglie di riferimento: numero di condizione 30, VIF 5 e 10.
+print(data.frame(
+  num_condizione = round(ci, 1),
+  vif_max        = round(max(vif), 2),
+  vif_su         = names(which.max(vif)),
+  vif_oltre_5    = sum(vif > 5),
+  vif_oltre_10   = sum(vif > 10)
+), row.names = FALSE)
+```
+
+Le 5 correlazioni più alte fra covariate.
+
+```{r}
+ut <- which(upper.tri(R), arr.ind = TRUE)
+cp <- data.frame(a = CAND[ut[, 1]], b = CAND[ut[, 2]], r = R[ut])
+cp <- cp[order(-abs(cp$r)), ][1:5, ]
+print(data.frame(cp[1:2], r = sprintf("%+.3f", cp$r)), row.names = FALSE)
+```
+
+## Sezione 5 - Standardizzazione e cross-validation a gruppi
+
+La penalizzazione somma |β| o β² e **non è invariante alla scala**, quindi covariate su scale molto diverse (d_elo con sd ≈ 256, le dummy con sd ≈ 0,5) verrebbero penalizzate in modo incomparabile e vanno standardizzate. La cross-validation è **a gruppi**, il gruppo è la partita, così le due righe restano nello stesso fold - separarle abbasserebbe λ in modo ottimistico (leakage, condividono quasi tutte le covariate). Media, sd e fold si stimano sulle 200 righe di stima. Dettaglio pieno nella Metodologia.
+
+Centro (`mu`) e scala (`sv`) dalle righe di stima, applicati a tutto `X`.
+
+```{r}
+mu <- colMeans(X[tr, , drop = FALSE])
+sv <- apply(X[tr, , drop = FALSE], 2, sd)
+##  NB divisore: sd() usa n-1, ISLR (eq. 6.6) usa n. Differiscono per c = sqrt(n/(n-1)),
+##  costante per tutte le colonne, che riparametrizza lambda ma lascia il fit identico.
+Xs <- as.data.frame(scale(X, center = mu, scale = sv))
+
+Xtr <- Xs[tr, , drop = FALSE]
+Xsf <- Xs[sf, , drop = FALSE]
+ytr <- y[tr]
+```
+
+Assegnazione dei fold per partita, con guardia di coerenza (le due righe di una partita nello stesso fold).
+
+```{r}
+fold_partite <- function(idx, seed = CFG$seed) {
+  p <- unique(D$match_id[idx]); set.seed(seed)
+  f <- sample(rep_len(1:CFG$n_fold, length(p))); names(f) <- p
+  as.integer(f[as.character(D$match_id[idx])])
+}
+fold <- fold_partite(tr)
+stopifnot(all(tapply(fold, D$match_id[tr], function(z) length(unique(z))) == 1))
+```
+
+#### Funzioni di servizio
+
+GLM di Poisson non penalizzato e la sua verosimiglianza cross-validata.
+
+```{r}
+## GLM di Poisson non penalizzato (ML). Restituisce la stessa struttura di stima(),
+## così entra nelle stesse funzioni di confronto. Conta in GLM_DIAG le non-convergenze
+## dell'IRLS e le colonne aliased (coefficiente NA -> posto a 0, come predict.glm),
+## poi stampate nella Sezione 6.
+GLM_DIAG <- list(n_fit = 0L, n_non_conv = 0L, n_aliased = 0L)
+
+fit_glm <- function(yy, XX) {
+  XX <- as.matrix(XX)
+  g  <- suppressWarnings(glm.fit(cbind(1, XX), yy, family = poisson()))
+  b  <- g$coefficients
+  GLM_DIAG$n_fit      <<- GLM_DIAG$n_fit + 1L
+  GLM_DIAG$n_non_conv <<- GLM_DIAG$n_non_conv + as.integer(!isTRUE(g$converged))
+  GLM_DIAG$n_aliased  <<- GLM_DIAG$n_aliased + sum(is.na(b))
+  b[is.na(b)] <- 0
+  list(b = as.numeric(b), nomi = c("(intercept)", colnames(XX)),
+       lambda = 0, cvl = NA, tipo = "glm")
+}
+
+## verosimiglianza cross-validata del GLM, sugli stessi fold di Ridge e Lasso (confronto omogeneo).
+## È l'analogo senza penalità del cvl che 'penalized' massimizza.
+cvl_glm <- function(yy, XX, fold) {
+  XX <- as.matrix(XX); s <- 0
+  for (k in sort(unique(fold))) {
+    itr <- fold != k; ite <- fold == k
+    f   <- fit_glm(yy[itr], XX[itr, , drop = FALSE])   # stessa funzione: stessi controlli
+    eta <- f$b[1] + XX[ite, , drop = FALSE] %*% f$b[-1]
+    s   <- s + sum(dpois(yy[ite], exp(eta), log = TRUE))
+  }
+  s
+}
+```
+
+Dispatch `stima()` - ridge (L2 pura) · lasso (L1 pura) · glm - e funzioni ausiliarie.
+
+```{r}
+## stima. tipo = "ridge" (L2 pura), "lasso" (L1 pura) oppure "glm" (non penalizzato).
+stima <- function(yy, XX, fold, tipo) {
+  if (tipo == "glm") return(fit_glm(yy, XX))
+  XX <- as.matrix(XX)
+  set.seed(CFG$seed)
+  cv <- if (tipo == "lasso")
+    penalized::optL1(yy, XX, model = "poisson", fold = fold,
+                     standardize = FALSE, trace = FALSE)   # lambda2 = 0  -> L1 pura
+  else
+    penalized::optL2(yy, XX, model = "poisson", fold = fold,
+                     standardize = FALSE, trace = FALSE)   # lambda1 = 0  -> L2 pura
+  b <- coef(cv$fullfit, "all")
+  list(b = as.numeric(b), nomi = names(b), lambda = cv$lambda, cvl = cv$cvl, tipo = tipo)
+}
+
+media_attesa <- function(fit, XX) {
+  XX <- as.matrix(XX)
+  b  <- coefs(fit)
+  as.numeric(exp(fit$b[1] + XX %*% b[colnames(XX)]))
+}
+
+coefs <- function(fit) { b <- fit$b[-1]; names(b) <- fit$nomi[-1]; b }
+attive <- function(fit) { b <- coefs(fit); b[abs(b) > 1e-8] }
+```
+
+Riferimento a sola intercetta (la baseline del confronto).
+
+```{r}
+## verosimiglianza cross-validata del modello a sola intercetta (il riferimento)
+cvl_baseline <- function(yy, fold) {
+  s <- 0
+  for (k in sort(unique(fold))) {
+    itr <- fold != k; ite <- fold == k
+    s <- s + sum(dpois(yy[ite], mean(yy[itr]), log = TRUE))
+  }
+  s
+}
+CVL0 <- cvl_baseline(ytr, fold)
+```
+
+Griglia di Poisson, esiti 1/X/2 e Ranked Probability Score.
+
+```{r}
+## griglia di Poisson: da due lambda alle probabilità di esito
+##  La rinormalizzazione ridistribuisce la coda oltre kmax. Il controllo su
+##  sum(G) non è pedanteria, perché con una lambda molto grande (possibile solo per il
+##  GLM, che non è vincolato) dpois(0:kmax, lambda) andrebbe tutta in
+##  sottoflusso, sum(G) varrebbe 0 e la griglia diventerebbe NaN senza errore,
+##  propagando NaN in RPS e nelle medie. Meglio fermarsi.
+griglia <- function(lA, lB, kmax = CFG$max_gol) {
+  G <- outer(dpois(0:kmax, lA), dpois(0:kmax, lB))
+  tot <- sum(G)
+  if (!is.finite(tot) || tot <= 0)
+    stop(sprintf("griglia degenere: lambda = %.3g / %.3g, massa entro %d gol = %.3g",
+                 lA, lB, kmax, tot))
+  G / tot
+}
+esiti <- function(G) c(vittoria_A = sum(G[lower.tri(G)]),
+                       pareggio   = sum(diag(G)),
+                       vittoria_B = sum(G[upper.tri(G)]))
+
+## Ranked Probability Score: 0 = previsione perfetta.
+rps <- function(p, esito) {
+  cp <- cumsum(p); co <- cumsum(esito)
+  sum((cp[1:2] - co[1:2])^2) / 2
+}
+```
+
+## Sezione 6 - GLM di Poisson (senza penalizzazione)
+
+Il GLM è il modello di partenza, massima verosimiglianza senza penalità, e il riferimento rispetto a cui si misurano Ridge e Lasso. Stimando tutti i coefficienti senza vincoli ottiene il miglior adattamento possibile sui dati di stima, al prezzo del sovradattamento, cioè una previsione peggiore sui dati nuovi (confronto formale nelle Sezioni 9 e 10). La stima ML è invariante alla standardizzazione, ma si usa comunque sulle covariate standardizzate, così i coefficienti stanno sulla stessa scala di Ridge e Lasso e si leggono nella stessa tabella. Lettura piena nella Relazione.
+
+Stima del GLM, con la verosimiglianza cross-validata sugli stessi fold, e la tabella di sintesi.
+
+```{r}
+fG     <- stima(ytr, Xtr, fold, "glm")
+fG$cvl <- cvl_glm(ytr, Xtr, fold)
+aG     <- attive(fG)
+loglik_in_G <- sum(dpois(ytr, media_attesa(fG, Xtr), log = TRUE))
+
+ris <- data.frame(
+  voce = c("coefficienti stimati", "loglik in campione", "cvl (cross-validata)",
+           "cvl a sola intercetta", "guadagno su intercetta", "ottimismo (loglik - cvl)"),
+  valore = c(sprintf("%d/%d", length(aG), length(CAND)),
+             sprintf("%.2f",  loglik_in_G),
+             sprintf("%.2f",  fG$cvl),
+             sprintf("%.2f",  CVL0),
+             sprintf("%+.2f", fG$cvl - CVL0),
+             sprintf("%.2f",  loglik_in_G - fG$cvl)),
+  nota = c("il GLM tiene tutto, non restringe",
+           "massima fra le stime su queste covariate",
+           "", "", "", ""),
+  stringsAsFactors = FALSE)
+print(ris, row.names = FALSE, right = FALSE)
+
+## diagnostica dei fit GLM (fit principale + i fold di CV), tutti puliti
+print(data.frame(fit_glm         = GLM_DIAG$n_fit,
+                 non_convergenze = GLM_DIAG$n_non_conv,
+                 colonne_aliased = GLM_DIAG$n_aliased),
+      row.names = FALSE)
+
+stopifnot(GLM_DIAG$n_non_conv == 0, GLM_DIAG$n_aliased == 0)
+```
+
+#### Errori standard (che i modelli penalizzati non danno)
+
+```{r}
+XG   <- cbind(1, as.matrix(Xtr))
+muG  <- media_attesa(fG, Xtr)
+seG  <- sqrt(diag(solve(crossprod(XG, XG * muG))))[-1]
+zG   <- coefs(fG) / seG
+oG   <- order(-abs(zG))
+
+##   coefficienti (covariata standardizzata), ordinati per |z|:
+print(data.frame(covariata = CAND[oG],
+                 coefficiente = sprintf("%+.4f", coefs(fG)[oG]),
+                 err.standard = sprintf("%.4f", seG[oG]),
+                 z            = sprintf("%+.2f", zG[oG]),
+                 p            = sprintf("%.4f", 2 * pnorm(-abs(zG[oG])))),
+      row.names = FALSE)
+```
+
+Con |z| > 1,96 ci sono `r sum(abs(zG) > 1.96)` covariate su `r length(CAND)`; per solo effetto del caso ne attenderemmo circa `r round(length(CAND) * 0.05, 1)`, anche se nessuna contasse davvero. Il GLM, da solo, non dice quali covariate servono.
+
+## Sezione 7 - Ridge (penalità L2)
+
+Il Ridge massimizza la verosimiglianza penalizzata con una penalità quadratica su β. La penalità restringe i coefficienti verso zero ma non ce li porta mai, perché il gradiente λ₂·β si annulla proprio in β=0, quindi il Ridge non seleziona e tiene tutte le 20 covariate con coefficienti piccoli. Il λ₂ lo sceglie optL2 massimizzando la verosimiglianza cross-validata. La parametrizzazione di penalized differisce da quella di ISLR e glmnet per il fattore 1/2, il verso e il criterio di scelta di λ, per cui il λ stampato non va confrontato cifra per cifra con i loro, e il dettaglio sta nelle Notazioni.
+
+Stima Ridge e relativi coefficienti.
+
+```{r}
+fR <- stima(ytr, Xtr, fold, "ridge")
+
+bR <- sort(coefs(fR), decreasing = TRUE)
+print(data.frame(covariata = names(bR), coefficiente = sprintf("%+.4f", bR)), row.names = FALSE)
+```
+
+## Sezione 8 - Lasso (penalità L1)
+
+Il Lasso massimizza la verosimiglianza penalizzata con una penalità sul valore assoluto dei coefficienti. Quella penalità ha uno spigolo in zero, con derivata ±λ₁ ai due lati, e questo spinge esattamente a zero i coefficienti piccoli, che ci restano, quindi il Lasso seleziona. È il modello di previsione del progetto. Le convenzioni su λ (fattore 1/2, verso, criterio di scelta) e la loro non confrontabilità con ISLR sono quelle della Sez 7.
+
+Stima Lasso, con i coefficienti selezionati e le covariate azzerate.
+
+```{r}
+fL <- stima(ytr, Xtr, fold, "lasso")
+aL <- attive(fL)
+
+riep <- data.frame(
+  voce   = c("lambda1 (CV)", "cvl", "cvl baseline", "guadagno su baseline", "covariate selezionate"),
+  valore = c(sprintf("%.4f", fL$lambda), sprintf("%.2f", fL$cvl), sprintf("%.2f", CVL0),
+             sprintf("%+.2f", fL$cvl - CVL0),
+             sprintf("%d su %d (%d azzerate)", length(aL), length(CAND), length(CAND) - length(aL))),
+  stringsAsFactors = FALSE)
+print(riep, row.names = FALSE)
+
+aL_ord <- sort(aL, decreasing = TRUE)
+tab <- data.frame(covariata = names(aL_ord),
+                  coefficiente = sprintf("%+.4f", aL_ord),
+                  moltiplicatore = sprintf("x%.3f", exp(aL_ord)))
+print(tab, row.names = FALSE)
+
+data.frame(azzerata = setdiff(CAND, names(aL)))
+```
+
+#### Verifica dell'ottimo (optL1 vs profL1)
+
+```{r}
+## la documentazione di penalized avverte che optL1 usa l'algoritmo di Brent e può
+## fermarsi su un ottimo locale; gli autori raccomandano di controllare con profL1.
+set.seed(CFG$seed)
+PROFILO <- penalized::profL1(ytr, as.matrix(Xtr), model = "poisson", fold = fold,
+                          minlambda1 = 0.5, maxlambda1 = 120, steps = 100,
+                          minsteps = 100, standardize = FALSE, trace = FALSE)
+i_max  <- which.max(PROFILO$cvl)
+n_picchi <- sum(diff(sign(diff(PROFILO$cvl))) == -2)
+cmp <- data.frame(
+  metodo = c("optL1 (Brent)", "profL1 (griglia, 100 val.)"),
+  lambda = c(fL$lambda, PROFILO$lambda[i_max]),
+  cvl    = c(fL$cvl,    PROFILO$cvl[i_max]))
+print(cmp, row.names = FALSE)
+```
+
+Il profilo della verosimiglianza cross-validata ha `r n_picchi` `r ngettext(n_picchi, "massimo locale", "massimi locali")`.
+
+#### Dispersione residua (verifica dell'assunzione di Poisson)
+
+```{r}
+## Dispersione dei residui di Pearson dopo il fit del Lasso.
+## I gradi di libertà usano il numero di coefficienti non nulli (stimatore non distorto,
+##   Zou-Hastie-Tibshirani 2007). Il chi2 di Pearson è approssimato con conteggi bassi,
+##   quindi il p-value indica assenza di segnali contrari, non è prova formale.
+lam_fit <- media_attesa(fL, Xtr)
+pear    <- (ytr - lam_fit) / sqrt(lam_fit)
+gl      <- length(ytr) - length(aL) - 1
+chi2 <- sum(pear^2)
+disp <- chi2 / gl
+pval <- pchisq(chi2, gl, lower.tail = FALSE)
+
+disp_tab <- data.frame(dispersione = disp, chi2 = chi2, gl = gl, p_value = pval, var_marg = RAPP_VAR_MEDIA)
+disp_tab
+```
+
+## Sezione 9 - Confronto finale fra GLM, Ridge e Lasso
+
+Le tre stime si confrontano su due metriche complementari. La verosimiglianza in campione misura quanto il modello aderisce ai dati con cui è stimato, e il GLM la massimizza per costruzione. La verosimiglianza cross-validata misura quanto prevede su dati tenuti fuori, sugli stessi fold, ed è la funzione obiettivo di penalized. Lo scarto fra le due è la firma del sovradattamento.
+
+La tabella mette le tre stime, più la sola intercetta, a confronto sulle due metriche.
+
+```{r}
+ll_in  <- function(fit) sum(dpois(ytr, media_attesa(fit, Xtr), log = TRUE))
+ll_int <- sum(dpois(ytr, mean(ytr), log = TRUE))       # in campione, sola intercetta
+
+cfr <- data.frame(
+  modello   = c("sola intercetta", "GLM (nessuna penalità)", "RIDGE (L2)", "LASSO (L1)"),
+  lambda    = c(NA, 0, round(fR$lambda, 3), round(fL$lambda, 3)),
+  attive    = c(0, length(attive(fG)), length(attive(fR)), length(attive(fL))),
+  loglik_in = round(c(ll_int, ll_in(fG), ll_in(fR), ll_in(fL)), 2),
+  cvl       = round(c(CVL0,   fG$cvl,    fR$cvl,    fL$cvl), 2)
+)
+cfr$guad_cvl <- sprintf("%+.2f", cfr$cvl - CVL0)
+print(cfr, row.names = FALSE)
+
+##  Il cvl del pacchetto e il riferimento a sola intercetta includono entrambi il termine
+##    -log(y!), quindi stanno sulla stessa scala. Se il pacchetto lo omettesse il confronto
+##    sarebbe sfalsato di questa costante (dettaglio nella Metodologia).
+print(data.frame(somma_log_fattoriali = round(sum(lfactorial(ytr)), 2)), row.names = FALSE)
+```
+
+Il modello migliore in campione e in cross-validation.
+
+```{r}
+mods     <- c("GLM", "RIDGE", "LASSO")
+best_in  <- mods[which.max(c(ll_in(fG), ll_in(fR), ll_in(fL)))]
+best_cvl <- mods[which.max(c(fG$cvl,    fR$cvl,    fL$cvl))]
+data.frame(in_campione = best_in, in_CV = best_cvl)
+```
+
+I coefficienti a confronto, su covariata standardizzata.
+
+```{r}
+cL <- coefs(fL)[CAND]
+cc <- data.frame(covariata = CAND,
+                 GLM   = sprintf("%+.4f", coefs(fG)[CAND]),
+                 RIDGE = sprintf("%+.4f", coefs(fR)[CAND]),
+                 LASSO = sprintf("%+.4f", cL))
+cc$LASSO[abs(cL) <= 1e-8] <- "     0  <-- azzerata"
+print(cc, row.names = FALSE)
+```
+
+Il modello di previsione del progetto è il Lasso, che sui dati attuali ha anche la cvl più alta. Il confronto fuori campione, con un'altra metrica, arriva nella Sezione 10.
+
+## Sezione 10 - Validazione fuori campione
+
+La cvl si calcola sugli stessi dati con cui si sceglie λ. Qui si fa qualcosa di più onesto, si stima sui turni precedenti e si prevede sui turni successivi, che il modello non ha mai visto. Media e sd per la standardizzazione si ricalcolano dentro ogni blocco, sui soli dati di stima di quel blocco. La metrica è l'RPS, dove 0 è la previsione perfetta e che tiene conto dell'ordine degli esiti (vittoria, pareggio, sconfitta), a differenza dell'errore quadratico.
+
+I blocchi rolling-origin, poi le funzioni che validano i modelli e il baseline.
+
+```{r}
+blocchi <- list(
+  list(nome = "Gironi -> Sedicesimi",  stima = "Gironi",
+       prev = "Sedicesimi"),
+  list(nome = "+ Sedicesimi -> Ottavi", stima = c("Gironi", "Sedicesimi"),
+       prev = "Ottavi"),
+  list(nome = "+ Ottavi -> Quarti",     stima = c("Gironi", "Sedicesimi", "Ottavi"),
+       prev = "Quarti")
+)
+
+valida <- function(tipo) {
+  R <- NULL
+  for (b in blocchi) {
+    itr <- which(D$fase %in% b$stima)
+    ite <- which(D$fase %in% b$prev)
+
+    m <- colMeans(X[itr, , drop = FALSE]); s <- apply(X[itr, , drop = FALSE], 2, sd)
+    ok <- s > 1e-9
+    s[!ok] <- 1
+    Z  <- as.data.frame(scale(X, center = m, scale = s))[, ok, drop = FALSE]
+
+    f   <- stima(y[itr], Z[itr, , drop = FALSE], fold_partite(itr), tipo)
+    lam <- media_attesa(f, Z[ite, , drop = FALSE])
+
+    for (p in unique(D$match_id[ite])) {
+      k  <- which(D$match_id[ite] == p)
+      pr <- esiti(griglia(lam[k[1]], lam[k[2]]))
+      gA <- y[ite][k[1]]; gB <- y[ite][k[2]]
+      ob <- as.numeric(c(gA > gB, gA == gB, gA < gB))
+      R  <- rbind(R, data.frame(blocco = b$nome, partita = p,
+                                rps = rps(pr, ob),
+                                mae = (abs(lam[k[1]] - gA) + abs(lam[k[2]] - gB)) / 2))
+    }
+  }
+  R
+}
+
+## baseline: ogni squadra segna la media dei gol vista fino a quel turno
+valida_base <- function() {
+  R <- NULL
+  for (b in blocchi) {
+    itr <- which(D$fase %in% b$stima); ite <- which(D$fase %in% b$prev)
+    lam <- mean(y[itr])
+    for (p in unique(D$match_id[ite])) {
+      k  <- which(D$match_id[ite] == p)
+      pr <- esiti(griglia(lam, lam))
+      gA <- y[ite][k[1]]; gB <- y[ite][k[2]]
+      ob <- as.numeric(c(gA > gB, gA == gB, gA < gB))
+      R  <- rbind(R, data.frame(blocco = b$nome, partita = p, rps = rps(pr, ob),
+                                mae = (abs(lam - gA) + abs(lam - gB)) / 2))
+    }
+  }
+  R
+}
+
+VG <- valida("glm"); VR <- valida("ridge"); VL <- valida("lasso"); VB <- valida_base()
+```
+
+Partite previste fuori campione `r nrow(VL)`.
+
+Risultati aggregati, RPS e MAE per modello.
+
+```{r}
+res <- data.frame(
+  modello = c("BASELINE (sola media)", "GLM (nessuna penalità)", "RIDGE (L2)", "LASSO (L1)"),
+  RPS     = round(c(mean(VB$rps), mean(VG$rps), mean(VR$rps), mean(VL$rps)), 4),
+  MAE     = round(c(mean(VB$mae), mean(VG$mae), mean(VR$mae), mean(VL$mae)), 4)
+)
+print(res[order(res$RPS), ], row.names = FALSE)
+```
+
+RPS per blocco.
+
+```{r}
+nb <- sapply(blocchi, `[[`, "nome")
+print(data.frame(
+  blocco   = nb,
+  n        = as.integer(table(VL$blocco)[nb]),
+  BASELINE = round(tapply(VB$rps, VB$blocco, mean)[nb], 4),
+  GLM      = round(tapply(VG$rps, VG$blocco, mean)[nb], 4),
+  RIDGE    = round(tapply(VR$rps, VR$blocco, mean)[nb], 4),
+  LASSO    = round(tapply(VL$rps, VL$blocco, mean)[nb], 4)
+), row.names = FALSE)
+```
+
+Confronto sul baseline e fra i tre modelli.
+
+```{r}
+## test appaiati sulle differenze di RPS, partita per partita
+prova <- function(a, b, nome_a, nome_b) {
+  d <- a - b
+  t <- t.test(d)
+  data.frame(confronto  = paste(nome_a, "contro", nome_b),
+             diff_media = sprintf("%+.4f", mean(d)),
+             t          = sprintf("%+.2f", t$statistic),
+             p          = sprintf("%.4f", t$p.value))
+}
+test_app <- rbind(
+  prova(VB$rps, VG$rps, "BASELINE", "GLM"),
+  prova(VB$rps, VL$rps, "BASELINE", "LASSO"),
+  prova(VB$rps, VR$rps, "BASELINE", "RIDGE"),
+  prova(VG$rps, VL$rps, "GLM",      "LASSO"),
+  prova(VG$rps, VR$rps, "GLM",      "RIDGE"),
+  prova(VL$rps, VR$rps, "LASSO",    "RIDGE")
+)
+print(test_app, row.names = FALSE)
+## differenza media positiva = il primo dei due è peggiore
+```
+
+I test trattano le partite come repliche indipendenti, ma non lo sono, perché dentro ogni blocco le previsioni vengono dallo stesso modello. I p-value risultano quindi più piccoli del dovuto e vanno letti come indicativi, con la tabella per blocco qui sopra come controllo di robustezza (un vantaggio presente in tutti i blocchi è solido, uno concentrato in un blocco solo no). Il dettaglio è nella Relazione.
+
+```{r}
+d_GL <- mean(VG$rps) - mean(VL$rps)
+p_GL <- t.test(VG$rps - VL$rps)$p.value
+```
+
+Fuori campione la differenza di RPS fra GLM e Lasso vale `r sprintf("%+.4f", d_GL)` con p = `r sprintf("%.4f", p_GL)`, cioè nessuna differenza rilevabile sull'esito 1/X/2, mentre in cross-validation il GLM perdeva nettamente. Non è un'incoerenza, perché le due metriche valutano oggetti diversi, la cvl l'intera densità predittiva dei conteggi e l'RPS solo il collasso a tre esiti. Su questi dati la penalizzazione non compra accuratezza sull'1/X/2, dove i tre modelli sono equivalenti e battono tutti il baseline, ma compra una densità predittiva migliore e un modello leggibile con 4 coefficienti invece di 20. La discussione piena è nella Relazione.
+
+## Sezione 11 - Effetti fissi di squadra
+
+Per ogni squadra due dummy, una di attacco (feA_, quanto segna) e una di difesa (feD_, quanto fa segnare all'avversario), nella specificazione di Maher (1982). Il modello congiunto covariate più dummy è singolare, perché ogni covariata statica di squadra è combinazione lineare esatta delle dummy. Il Lasso stima comunque, perché la penalità L1 rende la soluzione unica, ma la scelta fra covariata e dummy la fa la norma L1, non i dati. La singolarità è verificata numericamente qui sotto.
+
+Costruzione delle dummy di squadra.
+
+```{r}
+XF <- X
+for (s in sort(unique(c(D$sq_id, D$av_id)))) {
+  XF[[paste0("feA_", s)]] <- as.numeric(D$sq_id == s)
+  XF[[paste0("feD_", s)]] <- as.numeric(D$av_id == s)
+}
+FE <- grep("^fe[AD]_", names(XF), value = TRUE)
+```
+
+Dummy di squadra `r length(FE)`, `r length(FE)/2` di attacco e `r length(FE)/2` di difesa.
+
+#### Verifica della singolarità
+
+```{r}
+## Verifica singolarità: d_elo è combinazione lineare esatta delle dummy di squadra
+##   (d_elo_nello_span == TRUE) -> la matrice congiunta covariate + effetti fissi è
+##   singolare. Il Lasso stima comunque, ma la scelta fra covariata e dummy la fa la norma L1.
+
+Mfe     <- as.matrix(XF[tr, FE])
+qr_fe   <- qr(Mfe)
+rk_fe   <- qr_fe$rank
+rk_aug  <- qr(cbind(1, Mfe))$rank
+in_span <- qr(cbind(Mfe, X$d_elo[tr]))$rank == rk_fe
+##  proiezione di d_elo sullo spazio generato dalle dummy: se lo scarto è zero macchina,
+##    d_elo ne è combinazione lineare esatta.
+scarto_elo <- max(abs(qr.fitted(qr_fe, X$d_elo[tr]) - X$d_elo[tr]))
+
+sing_tab <- data.frame(
+  rango_dummy          = rk_fe,
+  rango_intercetta     = rk_aug,
+  d_elo_nello_span     = in_span,
+  scarto_ricostruzione = sprintf("%.2e", scarto_elo)
+)
+sing_tab
+```
+
+Tre configurazioni a confronto, solo covariate, solo effetti fissi (Maher puro), entrambe.
+
+```{r}
+mF <- colMeans(XF[tr, ]); sd_XF <- apply(XF[tr, ], 2, sd)
+sF <- sd_XF; sF[sF < 1e-9] <- 1                             # copia da correggere per la scala
+ZF <- as.data.frame(scale(XF, center = mF, scale = sF))
+okF <- sd_XF > 1e-9 & (colSums(is.na(ZF[c(tr, sf), ])) == 0)
+ZF  <- ZF[, okF, drop = FALSE]
+
+conf <- list(
+  "solo covariate (il modello scelto)" = setdiff(names(ZF), FE),
+  "solo effetti fissi (Maher 1982)"    = intersect(names(ZF), FE),
+  "covariate + effetti fissi"          = names(ZF)
+)
+R10 <- NULL
+FIT10 <- list()
+for (nm in names(conf)) {
+  f <- stima(ytr, ZF[tr, conf[[nm]], drop = FALSE], fold, "lasso")
+  FIT10[[nm]] <- f
+  a <- attive(f)
+  R10 <- rbind(R10, data.frame(
+    configurazione = nm,
+    colonne        = length(conf[[nm]]),
+    lambda         = round(f$lambda, 2),
+    selezionate    = length(a),
+    cvl            = round(f$cvl, 2)))
+}
+R10 <- rbind(R10, data.frame(configurazione = "sola intercetta", colonne = 0,
+                             lambda = NA, selezionate = 0, cvl = round(CVL0, 2)))
+print(R10[order(-R10$cvl), ], row.names = FALSE)
+```
+
+Che cosa seleziona il Lasso con covariate ed effetti fissi.
+
+```{r}
+fFE <- FIT10[["covariate + effetti fissi"]]
+aFE <- attive(fFE)
+fe_sel  <- grep("^fe[AD]_", names(aFE), value = TRUE)
+cov_sel <- setdiff(names(aFE), fe_sel)
+```
+
+Nel modello con effetti fissi il Lasso tiene `r length(aFE)` colonne su `r length(conf[["covariate + effetti fissi"]])`, cioè `r length(cov_sel)` covariate strutturali (`r paste(cov_sel, collapse = ", ")`) e `r length(fe_sel)` effetti fissi.
+
+I 5 effetti fissi più negativi.
+
+```{r}
+## feD_ negativo = difesa che concede meno; feA_ negativo = attacco che segna meno.
+fe_neg <- head(sort(aFE[fe_sel]), 5)
+data.frame(effetto_fisso = names(fe_neg), coefficiente = round(unname(fe_neg), 4))
+```
+
+Distribuzione delle partite per squadra in stima, la ragione per cui gli effetti fissi sovra-parametrizzano.
+
+```{r}
+## Quante partite ha giocato ciascuna squadra nelle righe di stima. Fino ai quarti il
+##   massimo è 6 (3 girone + sedicesimi + ottavi + quarti).
+
+n_part <- table(c(D$sq_id[tr], D$av_id[tr])) / 2   # /2: struttura diadica (2 righe per partita)
+tn     <- table(n_part)                            # distribuzione: quante squadre per n. partite
+
+data.frame(
+  partite   = as.integer(names(tn)),
+  n_squadre = as.integer(tn)
+)
+```
+
+## Sezione 12 - Previsione delle semifinali
+
+I gol delle due squadre sono modellati come due Poisson indipendenti di media λ_A e λ_B, e la probabilità del risultato esatto (a, b) è il prodotto delle due. Sommando le celle della griglia si ottengono 1/X/2. È un calcolo esatto su una griglia troncata a 12 gol e rinormalizzata.
+
+```{r}
+## Covariate selezionate ma inerti sulle semifinali, perché le 4 finaliste hanno lo stesso valore
+##   -> differenza squadra-avversario nulla -> il coefficiente non agisce. Le previsioni
+##   sono mosse dalle "attive", non da tutte le selezionate.
+
+lam_sf <- media_attesa(fL, Xsf)
+TOT   <- outer(0:CFG$max_gol, 0:CFG$max_gol, "+")   # gol totali per cella
+PREV  <- list()
+righe <- list()
+
+for (p in unique(D$match_id[sf])) {
+  k  <- which(D$match_id[sf] == p)
+  A  <- D$squadra[sf][k[1]]; B <- D$squadra[sf][k[2]]
+  lA <- lam_sf[k[1]];        lB <- lam_sf[k[2]]
+  G  <- griglia(lA, lB)
+  e  <- esiti(G)
+  qA <- e[1] + e[2]/2                                 # qualificazione: pareggio 50/50, risolto ai supplementari e rigori (verificato in Sez 13)
+  over <- setNames(sapply(CFG$soglie_over, function(s) 100 * sum(G[TOT > s])),
+                   paste0("over_", CFG$soglie_over))
+
+  PREV[[p]]  <- list(A = A, B = B, lA = lA, lB = lB, G = G, e = e, qA = qA)
+  righe[[p]] <- data.frame(
+    partita = paste(A, "-", B),
+    gol_1 = round(lA, 3), gol_2 = round(lB, 3), totale = round(lA + lB, 2),
+    P1 = round(100*e[1], 1), X = round(100*e[2], 1), P2 = round(100*e[3], 1),
+    qualif_1 = round(100*qA, 1), qualif_2 = round(100*(1 - qA), 1),
+    as.list(round(over, 1)), check.names = FALSE
+  )
+}
+
+print(do.call(rbind, righe), row.names = FALSE)
+```
+
+I risultati esatti più probabili, i 5 punteggi con probabilità più alta per partita.
+
+#### Argentina - Inghilterra
+
+```{r}
+## arrayInd -> indici di cella della griglia; -1 perché la griglia parte da 0 gol
+G   <- PREV[[1]]$G
+ord <- order(-as.vector(G))[1:5]
+rr  <- arrayInd(ord, dim(G))
+data.frame(risultato = paste0(rr[,1]-1, "-", rr[,2]-1), prob = round(100*G[ord], 1))
+```
+
+#### Francia - Spagna
+
+```{r}
+G   <- PREV[[2]]$G
+ord <- order(-as.vector(G))[1:5]
+rr  <- arrayInd(ord, dim(G))
+data.frame(risultato = paste0(rr[,1]-1, "-", rr[,2]-1), prob = round(100*G[ord], 1))
+```
+
+## Sezione 13 - Sensibilità
+
+La domanda non è qual è il numero, ma quanto cambia il numero se si cambia una scelta che si sarebbe potuta fare diversamente.
+
+Ogni scenario è una scelta di modellazione alternativa e restituisce le previsioni delle semifinali sotto quella scelta.
+
+```{r}
+scenari <- list()
+
+NOME_BASE <- sprintf("BASE (Lasso, %d covariate)", length(CAND))
+NOME_SEL  <- sprintf("solo le %d selezionate", length(aL))
+
+## covariate di ogni scenario "senza/solo", riusate più sotto
+insiemi <- list(
+  "senza valori di mercato" = setdiff(CAND, "d_log_valore"),
+  "senza punti FIFA"        = setdiff(CAND, "d_punti_fifa"),
+  "senza confederazioni"    = setdiff(CAND, grep("^conf_", CAND, value = TRUE))
+)
+insiemi[[NOME_SEL]] <- names(aL)
+
+scenari[[NOME_BASE]] <- function() media_attesa(fL, Xsf)
+
+scenari[["RIDGE invece di Lasso"]] <- function() media_attesa(fR, Xsf)
+
+scenari[["GLM invece di Lasso"]] <- function() media_attesa(fG, Xsf)
+
+scenari[["con EFFETTI FISSI (Maher)"]] <- function()
+  media_attesa(fFE, ZF[sf, conf[["covariate + effetti fissi"]], drop = FALSE])
+
+scenari[["solo EFFETTI FISSI (Maher puro)"]] <- function()
+  media_attesa(FIT10[["solo effetti fissi (Maher 1982)"]],
+           ZF[sf, conf[["solo effetti fissi (Maher 1982)"]], drop = FALSE])
+
+scenari[["senza valori di mercato"]] <- function() {
+  cc <- insiemi[["senza valori di mercato"]]
+  media_attesa(stima(ytr, Xtr[, cc], fold, "lasso"), Xsf[, cc])
+}
+scenari[["senza punti FIFA"]] <- function() {
+  cc <- insiemi[["senza punti FIFA"]]
+  media_attesa(stima(ytr, Xtr[, cc], fold, "lasso"), Xsf[, cc])
+}
+scenari[["senza confederazioni"]] <- function() {
+  cc <- insiemi[["senza confederazioni"]]
+  media_attesa(stima(ytr, Xtr[, cc], fold, "lasso"), Xsf[, cc])
+}
+scenari[[NOME_SEL]] <- function() {
+  cc <- insiemi[[NOME_SEL]]
+  media_attesa(stima(ytr, Xtr[, cc], fold, "lasso"), Xsf[, cc])
+}
+## cambia solo il seme che assegna le partite ai fold
+scenari[["altro seme dei fold"]] <- function()
+  media_attesa(stima(ytr, Xtr, fold_partite(tr, seed = 1), "lasso"), Xsf)
+```
+
+Per ogni scenario si calcolano le probabilità 1/X/2 delle due semifinali.
+
+```{r}
+SENS <- NULL
+for (nm in names(scenari)) {
+  lam <- scenari[[nm]]()
+  for (p in unique(D$match_id[sf])) {
+    k <- which(D$match_id[sf] == p)
+    e <- esiti(griglia(lam[k[1]], lam[k[2]]))
+    SENS <- rbind(SENS, data.frame(
+      partita  = p,
+      scenario = nm,
+      A        = D$squadra[sf][k[1]],
+      B        = D$squadra[sf][k[2]],
+      pA       = round(100*e[1], 1),
+      pari     = round(100*e[2], 1),
+      pB       = round(100*e[3], 1),
+      gol      = round(lam[k[1]] + lam[k[2]], 2)))
+  }
+}
+```
+
+Una tabella di sensibilità per semifinale.
+
+```{r}
+tabella_sens <- function(p) {
+  S <- SENS[SENS$partita == p, ]
+  A <- S$A[1]; B <- S$B[1]
+  TAB <- S[, c("scenario", "pA", "pari", "pB", "gol")]
+  names(TAB) <- c("scenario", A, "pareggio", B, "gol tot.")
+  TAB$favorito <- ifelse(S$pA > S$pB, A, B)
+  print(TAB, row.names = FALSE)
+}
+```
+
+#### Argentina - Inghilterra
+
+```{r}
+tabella_sens(unique(SENS$partita)[1])
+```
+
+#### Francia - Spagna
+
+```{r}
+tabella_sens(unique(SENS$partita)[2])
+```
+
+Stabilità del favorito fra gli scenari.
+
+```{r}
+SENS$sfida    <- paste(SENS$A, "-", SENS$B)                 # etichetta leggibile (partita = match_id)
+SENS$favorito <- ifelse(SENS$pA > SENS$pB, SENS$A, SENS$B)  # pari (pA==pB) -> B
+
+tally <- as.data.frame(table(sfida = SENS$sfida, favorito = SENS$favorito),
+                       responseName = "scenari")
+tally <- tally[tally$scenari > 0, ]                         # scarta le coppie sfida x squadra impossibili
+tally$robusto <- table(tally$sfida)[tally$sfida] == 1       # 1 sola favorita ovunque = robusto
+
+print(tally, row.names = FALSE)
+```
+
+Il divario della seconda semifinale, decomposto covariata per covariata sotto Lasso e sotto Ridge.
+
+```{r}
+##  Il disegno è antisimmetrico, quindi nella riga dell'avversario ogni differenza cambia
+##    segno e l'intercetta si elide:
+##    log(lambda_A / lambda_B) = somma_j beta_j * (z_A,j - z_B,j).
+##    La lettura di questi contributi è nella Relazione.
+k2  <- which(D$match_id[sf] == unique(D$match_id[sf])[2])
+Zsf <- as.matrix(Xsf[, CAND])
+dz  <- Zsf[k2[1], ] - Zsf[k2[2], ]
+
+##  azzera i -0 esatti, che sprintf stamperebbe come "-0.0000"
+zA <- Zsf[k2[1], ];         zA[abs(zA) < 1e-12] <- 0
+cl <- coefs(fL)[CAND] * dz; cl[abs(cl) < 1e-12] <- 0
+cr <- coefs(fR)[CAND] * dz; cr[abs(cr) < 1e-12] <- 0
+
+dec <- data.frame(covariata = CAND,
+                  z         = sprintf("%+.4f", zA),
+                  lasso     = sprintf("%+.4f", cl),
+                  ridge     = sprintf("%+.4f", cr))
+names(dec)[2] <- paste0("z_", D$squadra[sf][k2[1]])
+print(dec, row.names = FALSE)
+
+dec_tot <- data.frame(modello = c("LASSO (L1)", "RIDGE (L2)"),
+                      totale  = sprintf("%+.4f", c(sum(cl), sum(cr))))
+print(dec_tot, row.names = FALSE)
+
+##  il totale del Lasso deve coincidere col logaritmo del rapporto fra i valori attesi
+stopifnot(abs(sum(cl) - log(lam_sf[k2[1]] / lam_sf[k2[2]])) < 1e-9)
+```
+
+Le covariate selezionate rimuovendone una.
+
+```{r}
+## ri-stima il Lasso su ogni scenario
+sett <- list()
+for (nm in names(insiemi)) {
+  fs_ <- stima(ytr, Xtr[, insiemi[[nm]], drop = FALSE], fold, "lasso")
+  as_ <- attive(fs_)
+  sett[[nm]] <- data.frame(scenario = nm, lambda1 = round(fs_$lambda, 3), n_selezionate = length(as_))
+}
+
+do.call(rbind, sett)
+```
+
+Gli scenari distinti dalla base.
+
+```{r}
+## Scenari che tolgono covariate già azzerate coincidono con la base, quindi si contano i distinti.
+righe_dist <- list()
+for (p in unique(SENS$partita)) {
+  S    <- SENS[SENS$partita == p, ]
+  base <- S[S$scenario == NOME_BASE, ]
+  ugua <- S$scenario[abs(S$pA - base$pA) < 0.05 & S$scenario != NOME_BASE]
+  righe_dist[[p]] <- data.frame(
+    sfida           = paste(S$A[1], "-", S$B[1]),
+    alternativi     = nrow(S) - 1,
+    indistinguibili = length(ugua),
+    distinti        = nrow(S) - 1 - length(ugua),
+    coincidono      = paste(ugua, collapse = "; "))   # "" se nessuno
+}
+print(do.call(rbind, righe_dist), row.names = FALSE)
+```
+
+I supplementari come alternativa alla qualificazione 50/50.
+
+```{r}
+## Alternativa: i supplementari come 30' -> Poisson(lambda/3), poi rigori 50/50.
+##   Uno scarto piccolo dalla qualificazione 50/50 = assunzione innocua.
+righe_supp <- list()
+for (p in unique(D$match_id[sf])) {
+  P     <- PREV[[p]]
+  Gs    <- griglia(P$lA / 3, P$lB / 3)
+  es    <- esiti(Gs)
+  q_alt <- P$e[1] + P$e[2] * (es[1] + es[2] / 2)    # vittoria nei 90' + pareggio risolto ai suppl.
+  righe_supp[[p]] <- data.frame(
+    sfida                = paste(P$A, "-", P$B),
+    qualif_50_50         = round(100 * P$qA, 1),
+    qualif_supplementari = round(100 * q_alt, 1),
+    scarto_punti         = round(100 * (q_alt - P$qA), 2))
+}
+print(do.call(rbind, righe_supp), row.names = FALSE)
+```
+
+## Sezione 14 - Il Lasso con optim
+
+Riproduce la stima del pacchetto risolvendo il problema a mano. Il valore assoluto non è differenziabile in zero, quindi non si può passare il gradiente. Si usa una riparametrizzazione che scrive ogni coefficiente come differenza di due parti non negative, positiva e negativa, così il valore assoluto è la loro somma e all'ottimo una delle due è zero. Il problema diventa differenziabile con vincoli di non-negatività, che L-BFGS-B gestisce, e il gradiente è analitico. Il dettaglio è nella Metodologia.
+
+Obiettivo penalizzato e gradiente analitico, poi l'ottimizzazione con L-BFGS-B.
+
+```{r}
+Xm <- as.matrix(Xtr); n <- nrow(Xm); p <- ncol(Xm)
+lam1 <- fL$lambda
+
+obiettivo <- function(th) {
+  b0 <- th[1]; bp <- th[2:(p+1)]; bm <- th[(p+2):(2*p+1)]
+  b  <- bp - bm
+  eta <- b0 + Xm %*% b
+  -sum(ytr * eta - exp(eta)) + lam1 * sum(bp + bm)      # -loglik + penalità
+}
+gradiente <- function(th) {
+  b0 <- th[1]; bp <- th[2:(p+1)]; bm <- th[(p+2):(2*p+1)]
+  b  <- bp - bm
+  r  <- as.numeric(exp(b0 + Xm %*% b) - ytr)            # residuo di lavoro
+  g  <- as.numeric(crossprod(Xm, r))
+  c(sum(r), g + lam1, -g + lam1)
+}
+
+init <- c(log(mean(ytr)), rep(0, 2*p))
+opt  <- optim(init, obiettivo, gradiente, method = "L-BFGS-B",
+              lower = c(-Inf, rep(0, 2*p)),
+              control = list(maxit = 5000, factr = 1e2, pgtol = 1e-10))
+
+b_optim <- c(opt$par[1], opt$par[2:(p+1)] - opt$par[(p+2):(2*p+1)])
+b_pkg   <- fL$b
+names(b_optim) <- names(b_pkg) <- fL$nomi
+```
+
+Diagnostica dell'ottimizzazione.
+
+```{r}
+## convergenza: 0 = riuscita (codice di optim). [[1]] toglie il nome "function" da counts.
+print(data.frame(lambda1_pkg   = round(lam1, 4),
+                 convergenza   = opt$convergence,
+                 n_valutazioni = opt$counts[[1]]),
+      row.names = FALSE)
+```
+
+Coefficienti a confronto, penalized contro optim.
+
+```{r}
+scarto <- abs(b_pkg - b_optim)
+conf13 <- data.frame(parametro = names(b_pkg),
+                     penalized = sprintf("%+.6f", b_pkg),
+                     optim     = sprintf("%+.6f", b_optim),
+                     scarto    = sprintf("%.2e", scarto))
+print(conf13, row.names = FALSE)
+```
+
+Riepilogo della verifica.
+
+```{r}
+## azzerati: fra le p covariate, intercetta esclusa con [-1].
+print(data.frame(
+  scarto_massimo = sprintf("%.3e",  max(scarto)),
+  correlazione   = sprintf("%.10f", cor(b_pkg, b_optim)),
+  azzerati       = sprintf("%d/%d", sum(abs(b_pkg[-1]) < 1e-6 & abs(b_optim[-1]) < 1e-6), p)
+), row.names = FALSE)
+```
+
+## Sezione 15 - Grafici
+
+Questa sezione raccoglie le figure. Le prime riguardano la stima, cioè come si sceglie λ e che cosa fa la penalizzazione ai coefficienti, le altre il confronto fra i tre modelli e la previsione.
+
+#### 1. La curva della verosimiglianza cross-validata contro lambda
+
+```{r}
+par(mar = c(4.5, 4.5, 3, 1))
+plot(PROFILO$lambda, PROFILO$cvl, type = "l", lwd = 2.5, col = "grey25",
+     ylim = range(c(PROFILO$cvl, CVL0)),
+     xlab = expression(lambda[1]), ylab = "verosimiglianza cross-validata",
+     main = "Come la cross-validation sceglie lambda (Lasso)")
+abline(h = CVL0, lty = 3, col = "grey60")
+abline(v = fL$lambda, lty = 2, col = "firebrick", lwd = 2)
+points(fL$lambda, fL$cvl, pch = 19, col = "firebrick", cex = 1.4)
+text(fL$lambda, fL$cvl, sprintf("  lambda = %.2f", fL$lambda),
+     pos = 4, col = "firebrick", font = 2, cex = 0.9)
+text(max(PROFILO$lambda), CVL0, "sola intercetta", pos = 2, col = "grey50", cex = 0.8)
+```
+
+#### 2. Il percorso dei coefficienti, le covariate si azzerano una a una
+
+```{r}
+par(mar = c(4.5, 4.5, 3, 8))
+set.seed(CFG$seed)
+PATH <- penalized::penalized(ytr, Xm, model = "poisson", lambda1 = 1,
+                             steps = 60, trace = FALSE, standardize = FALSE)
+lams <- sapply(PATH, function(z) z@lambda1)
+BB   <- sapply(PATH, function(z) coef(z, "penalized", standardize = FALSE))
+BB   <- BB[CAND, ]
+matplot(lams, t(BB), type = "l", lty = 1, lwd = 2,
+        col = ifelse(CAND %in% names(aL), "firebrick", "grey78"),
+        xlab = expression(lambda[1]), ylab = "coefficiente",
+        main = "Il percorso del Lasso: i coefficienti si azzerano uno a uno")
+abline(h = 0, col = "grey40"); abline(v = fL$lambda, lty = 2, col = "grey30")
+for (n in names(aL))                     # etichette a destra, dove le curve finiscono
+  text(max(lams), BB[n, which.min(abs(lams - fL$lambda))], paste0(" ", n),
+       pos = 4, cex = 0.7, col = "firebrick", xpd = NA, font = 2)
+text(fL$lambda, max(BB), sprintf(" lambda scelto = %.1f", fL$lambda),
+     pos = 4, cex = 0.8, col = "grey30")
+legend("topright", inset = c(-0.28, 0.15), c("selezionate", "azzerate"),
+       col = c("firebrick", "grey78"), lwd = 2, bty = "n", cex = 0.75, xpd = NA)
+```
+
+#### 3. Il percorso del Ridge, restringe tutti e non azzera nessuno
+
+```{r}
+par(mar = c(4.5, 4.5, 3, 8))
+l2 <- exp(seq(log(fR$lambda / 40), log(fR$lambda * 40), length.out = 35))
+BR <- sapply(l2, function(L2) {
+  set.seed(CFG$seed)
+  fp <- penalized::penalized(ytr, Xm, model = "poisson", lambda1 = 0, lambda2 = L2,
+                             trace = FALSE, standardize = FALSE)
+  bb <- setNames(rep(0, length(CAND)), CAND)      # robusto: riempie solo i nomi presenti
+  cf <- coef(fp, "penalized", standardize = FALSE)
+  bb[names(cf)] <- cf
+  bb
+})
+matplot(l2, t(BR), type = "l", lty = 1, lwd = 2, log = "x",
+        col = ifelse(CAND %in% names(aL), "steelblue3", "grey78"),
+        xlab = expression(lambda[2]), ylab = "coefficiente",
+        main = "Il percorso del Ridge: restringe, ma non azzera")
+abline(h = 0, col = "grey40"); abline(v = fR$lambda, lty = 2, col = "grey30")
+yl <- BR[names(aL), ncol(BR)]
+yl <- yl + (rank(yl) - mean(rank(yl))) * 0.028   # scarto verticale, evita la sovrastampa
+for (n in names(aL))
+  text(max(l2), yl[n], paste0(" ", n),
+       pos = 4, cex = 0.7, col = "steelblue3", xpd = NA, font = 2)
+text(fR$lambda, max(BR), sprintf(" lambda2 scelto = %.2f", fR$lambda),
+     pos = 4, cex = 0.8, col = "grey30")
+legend("topright", inset = c(-0.28, 0.15), c("tenute dal Lasso", "azzerate dal Lasso"),
+       col = c("steelblue3", "grey78"), lwd = 2, bty = "n", cex = 0.75, xpd = NA)
+```
+
+Nel percorso del Ridge nessun coefficiente raggiunge lo zero, il minimo |β| vale `r sprintf("%.2e", min(abs(BR[, ncol(BR)])))`.
+
+#### 4. GLM, Ridge, Lasso, gli stessi coefficienti in tre regimi
+
+```{r, fig.width = 8, fig.height = 9}
+par(mar = c(4, 8.5, 3, 1))
+gG <- coefs(fG)[CAND]; gR <- coefs(fR)[CAND]; gL <- coefs(fL)[CAND]
+o  <- order(gR)
+m  <- rbind(gG[o], gR[o], gL[o])
+barplot(m, beside = TRUE, horiz = TRUE, las = 1, cex.names = 0.6,
+        col = c("grey65", "steelblue3", "firebrick"), border = NA,
+        xlab = "coefficiente (covariata standardizzata)",
+        main = "GLM non restringe. Ridge restringe. Il Lasso sceglie.")
+abline(v = 0, col = "grey30")
+legend("bottomright", c("GLM (nessuna penalità)", "RIDGE (L2)", "LASSO (L1)"),
+       fill = c("grey65", "steelblue3", "firebrick"), border = NA, bty = "n", cex = 0.8)
+```
+
+#### 5. Che cosa fa la penalizzazione a ogni coefficiente
+
+```{r}
+par(mar = c(4.5, 4.5, 3.5, 1))
+gG <- coefs(fG)[CAND]; gR <- coefs(fR)[CAND]; gL <- coefs(fL)[CAND]
+lim <- range(c(gG, gR, gL, 0))
+plot(NA, xlim = lim, ylim = lim, asp = 1,
+     xlab = "coefficiente GLM (nessuna penalità)",
+     ylab = "coefficiente dopo la penalizzazione",
+     main = "Che cosa fa la penalizzazione a ogni coefficiente")
+abline(h = 0, col = "grey85"); abline(v = 0, col = "grey85")
+segments(gG, gR, gG, gL, col = "grey88")     # unisce le due versioni dello stesso coefficiente
+abline(0, 1, lty = 2, col = "grey40")        # diagonale: nessun restringimento
+points(gG, gR, pch = 19, col = "steelblue3", cex = 1.15)
+points(gG, gL, pch = 17, col = "firebrick",  cex = 1.15)
+legend("topleft", bty = "n", cex = 0.78,
+       legend = c("RIDGE (L2)", "LASSO (L1)", "diagonale = nessun restringimento"),
+       pch = c(19, 17, NA), lty = c(NA, NA, 2),
+       col = c("steelblue3", "firebrick", "grey40"))
+```
+
+#### 6. Adattamento in campione contro previsione in CV
+
+```{r}
+par(mar = c(4.5, 8.5, 3.5, 1))
+mods_g <- c("sola intercetta", "GLM", "RIDGE", "LASSO")
+in_s   <- c(ll_int, ll_in(fG), ll_in(fR), ll_in(fL))
+cv_s   <- c(CVL0,   fG$cvl,    fR$cvl,    fL$cvl)
+plot(NA, xlim = range(c(in_s, cv_s)), ylim = c(0.5, 4.5), yaxt = "n",
+     xlab = "log-verosimiglianza (più alta = meglio)", ylab = "",
+     main = "Adattamento in campione contro previsione in CV")
+axis(2, 4:1, mods_g, las = 1)
+for (i in 1:4) {                              # il segmento È il sovradattamento
+  k <- 5 - i
+  segments(cv_s[i], k, in_s[i], k, col = "grey78", lwd = 4)
+  points(in_s[i], k, pch = 19, col = "grey25",    cex = 1.4)
+  points(cv_s[i], k, pch = 19, col = "firebrick", cex = 1.4)
+}
+legend("bottomleft", bty = "n", cex = 0.78, pch = 19,
+       col = c("grey25", "firebrick"), legend = c("in campione", "cross-validata"))
+```
+
+#### 7. Errore fuori campione, blocco per blocco
+
+```{r}
+par(mar = c(5.5, 4.5, 3.5, 1))
+nb_g <- sapply(blocchi, `[[`, "nome")
+M_g  <- rbind(tapply(VB$rps, VB$blocco, mean)[nb_g], tapply(VG$rps, VG$blocco, mean)[nb_g],
+              tapply(VR$rps, VR$blocco, mean)[nb_g], tapply(VL$rps, VL$blocco, mean)[nb_g])
+np_g <- as.integer(table(VL$blocco)[nb_g])
+barplot(M_g, beside = TRUE, border = NA, ylab = "RPS medio (più basso = meglio)",
+        col = c("grey82", "grey55", "steelblue3", "firebrick"),
+        names.arg = paste0(nb_g, "\n(n = ", np_g, ")"), cex.names = 0.68,
+        main = "Errore fuori campione, blocco per blocco")
+legend("topleft", c("BASELINE", "GLM", "RIDGE", "LASSO"), ncol = 4, bty = "n",
+       fill = c("grey82", "grey55", "steelblue3", "firebrick"), border = NA, cex = 0.75)
+```
+
+#### 8. Le due griglie di Poisson del modello di previsione (Lasso)
+
+```{r}
+par(mfrow = c(1, 2), mar = c(4.2, 4.2, 3.4, 1))
+for (p in unique(D$match_id[sf])) {
+  P <- PREV[[p]]; G <- P$G[1:6, 1:6]
+  image(0:5, 0:5, G, col = hcl.colors(64, "YlOrRd", rev = TRUE),
+        xlab = paste("gol", P$A), ylab = paste("gol", P$B),
+        main = sprintf("%s - %s", P$A, P$B), axes = FALSE)
+  axis(1, 0:5); axis(2, 0:5, las = 1); box()
+  for (i in 0:5) for (j in 0:5)
+    text(i, j, sprintf("%.1f", 100*G[i+1, j+1]), cex = 0.62,
+         col = ifelse(G[i+1, j+1] > max(G)*0.55, "white", "grey20"))
+  abline(0, 1, col = "grey30", lty = 2)
+}
+par(mfrow = c(1, 1))
+```
+
+#### 9. La griglia di Poisson secondo i tre modelli
+
+```{r}
+##  La scala colore è comune ai tre pannelli.
+lamG_sf <- media_attesa(fG, Xsf); lamR_sf <- media_attesa(fR, Xsf); lamL_sf <- media_attesa(fL, Xsf)
+for (p in unique(D$match_id[sf])) {
+  k <- which(D$match_id[sf] == p)
+  A <- D$squadra[sf][k[1]]; B <- D$squadra[sf][k[2]]
+  GG <- list(GLM   = griglia(lamG_sf[k[1]], lamG_sf[k[2]])[1:6, 1:6],
+             RIDGE = griglia(lamR_sf[k[1]], lamR_sf[k[2]])[1:6, 1:6],
+             LASSO = griglia(lamL_sf[k[1]], lamL_sf[k[2]])[1:6, 1:6])
+  zmax <- max(sapply(GG, max))
+  par(mfrow = c(1, 3), mar = c(4.2, 4.2, 3.0, 1), oma = c(0, 0, 2.4, 0))
+  for (nm in names(GG)) {
+    G <- GG[[nm]]
+    image(0:5, 0:5, G, col = hcl.colors(64, "YlOrRd", rev = TRUE), zlim = c(0, zmax),
+          xlab = paste("gol", A), ylab = paste("gol", B), main = nm, axes = FALSE)
+    axis(1, 0:5); axis(2, 0:5, las = 1); box()
+    for (i in 0:5) for (j in 0:5)
+      text(i, j, sprintf("%.1f", 100 * G[i + 1, j + 1]), cex = 0.62,
+           col = ifelse(G[i + 1, j + 1] > zmax * 0.55, "white", "grey20"))
+    abline(0, 1, col = "grey30", lty = 2)
+  }
+  mtext(sprintf("%s - %s : la griglia secondo i tre modelli (scala comune)", A, B),
+        outer = TRUE, font = 2, cex = 0.95)
+  par(mfrow = c(1, 1), oma = c(0, 0, 0, 0))
+}
+```
+
+#### 10. Le due semifinali secondo i tre modelli
+
+```{r, fig.width = 8, fig.height = 9}
+##  margine superiore ampio per titolo + legenda
+par(mfrow = c(2, 1), mar = c(4.2, 6.5, 4.4, 1))
+for (p in unique(D$match_id[sf])) {
+  k <- which(D$match_id[sf] == p)
+  A <- D$squadra[sf][k[1]]; B <- D$squadra[sf][k[2]]
+  E_g <- rbind(LASSO = esiti(griglia(lamL_sf[k[1]], lamL_sf[k[2]])),
+               RIDGE = esiti(griglia(lamR_sf[k[1]], lamR_sf[k[2]])),
+               GLM   = esiti(griglia(lamG_sf[k[1]], lamG_sf[k[2]])))
+  bp <- barplot(t(E_g) * 100, horiz = TRUE, las = 1, border = NA, xlim = c(0, 100),
+                col = c("firebrick", "grey78", "steelblue3"),
+                xlab = "probabilità dell'esito nei 90 minuti (%)", main = "")
+  title(main = sprintf("%s  -  %s", A, B), line = 3.0)
+  cum_g <- apply(E_g * 100, 1, cumsum)
+  for (i in 1:3) for (j in 1:3)
+    text(cum_g[j, i] - E_g[i, j] * 100 / 2, bp[i], sprintf("%.0f", 100 * E_g[i, j]),
+         cex = 0.72, col = ifelse(j == 2, "grey20", "white"), font = 2)
+  legend("top", inset = -0.10, xpd = NA, ncol = 3, bty = "n", cex = 0.72,
+         legend = c(A, "pareggio", B), border = NA,
+         fill = c("firebrick", "grey78", "steelblue3"))
+}
+par(mfrow = c(1, 1))
+```
+
+#### 11. Calibrazione, gol previsti contro osservati nei tre modelli
+
+```{r}
+##  Ogni modello ha i propri sestili. Le barre d'errore sono per il solo Lasso, il
+##  modello di previsione (tre serie sarebbero illeggibili).
+par(mar = c(4.5, 4.5, 3, 1))
+cal <- function(fit) {
+  lam <- media_attesa(fit, Xtr)
+  br  <- quantile(lam, seq(0, 1, length.out = 7))
+  gr  <- cut(lam, br, include.lowest = TRUE)
+  list(pre = tapply(lam, gr, mean), oss = tapply(ytr, gr, mean),
+       se  = tapply(ytr, gr, function(z) sd(z) / sqrt(length(z))))
+}
+cG <- cal(fG); cR <- cal(fR); cL <- cal(fL)
+rr <- range(c(cG$pre, cR$pre, cL$pre, cG$oss, cR$oss,
+              cL$oss - 2 * cL$se, cL$oss + 2 * cL$se))
+plot(NA, xlim = rr, ylim = rr,
+     xlab = "gol previsti dal modello (media del sestile)",
+     ylab = "gol osservati (media del sestile)",
+     main = "Calibrazione: sei sestili di gol attesi, tre modelli")
+abline(0, 1, lty = 2, col = "grey40")
+arrows(cL$pre, cL$oss - 1.96 * cL$se, cL$pre, cL$oss + 1.96 * cL$se,
+       angle = 90, code = 3, length = 0.04, col = "firebrick")
+lines(cG$pre, cG$oss, col = "grey55",     lwd = 2)
+lines(cR$pre, cR$oss, col = "steelblue3", lwd = 2)
+lines(cL$pre, cL$oss, col = "firebrick",  lwd = 2)
+points(cG$pre, cG$oss, pch = 15, col = "grey55",     cex = 1.2)
+points(cR$pre, cR$oss, pch = 17, col = "steelblue3", cex = 1.2)
+points(cL$pre, cL$oss, pch = 19, col = "firebrick",  cex = 1.4)
+legend("topleft", bty = "n", cex = 0.78, lwd = 2, pch = c(15, 17, 19),
+       col = c("grey55", "steelblue3", "firebrick"),
+       legend = c("GLM", "RIDGE", "LASSO (con IC 95%)"))
+```
+
+## Sintesi finale
+
+Sui dati fino ai quarti il modello scelto è il Lasso, che seleziona `r length(aL)` covariate su `r length(CAND)` con λ₁ = `r round(fL$lambda, 3)`. In cross-validation le tre verosimiglianze valgono GLM `r round(fG$cvl, 2)`, Ridge `r round(fR$cvl, 2)`, Lasso `r round(fL$cvl, 2)`, dove più alta è meglio. Le covariate selezionate sono `r paste(names(aL), collapse = ", ")`. Le due metriche di confronto danno risposte diverse, la cvl in Sezione 9 e l'RPS in Sezione 10, dove la discordanza è spiegata.
