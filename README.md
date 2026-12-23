@@ -20,12 +20,24 @@ The Lasso is the selected model: it keeps 4 of 20 covariates (FIFA points, log s
 Cross-validated log-likelihood (higher is better): GLM −291.60, Ridge −285.45, Lasso −283.93.
 The two metrics (CV likelihood and RPS) do not fully agree; the report explains why.
 
+<p>
+<img src="docs/lasso_path.png" width="48%" alt="Lasso coefficient path">
+<img src="docs/coefficients_glm_ridge_lasso.png" width="48%" alt="Coefficients under GLM, Ridge and Lasso">
+</p>
+
+*Left: Lasso path, with the CV-chosen λ₁ keeping four covariates. Right: standardised coefficients. The GLM does not shrink, Ridge shrinks everything, the Lasso selects.*
+
+<img src="docs/semifinal_score_grid.png" width="40%" alt="Predicted score grid for a semi-final">
+
+*Analytic Poisson score grid for a semi-final (probabilities in %).*
+
 ## Repository layout
 
 ```
 worldcup_2026_poisson_glm.Rmd   full analysis (R Markdown, commented in Italian)
 data/dati_mondiali_2026.csv     match-level dataset, 204 rows
 report/                         rendered HTML and PDF report
+docs/                           figures used in this README
 ```
 
 ## Reproduce
@@ -35,4 +47,4 @@ install.packages(c("penalized", "rmarkdown"))
 rmarkdown::render("worldcup_2026_poisson_glm.Rmd")
 ```
 
-Seed is fixed in Section 0 (`20260713`).
+Seed is fixed in Section 0 (`20260713`). Plot labels and comments are in Italian.
